@@ -1,14 +1,12 @@
 # WikiEdits: Live Wikipedia Edit Pipeline
 
-**Live dashboard:** !!![add Streamlit URL here once deployed]!!!
+[Live dashboard](https://dekafka-mac6ewnjzd8u2ryujpxwph.streamlit.app/)
 
-> Status: Phase 0 (design) complete; Phase 1 (infrastructure) in progress. Sections 2–5 record the data source and the design decisions made before building, using a 20-minute calibration sample of the live stream (`calibration.py`).
-
----
+> Status: complete. All five required parts run end to end: live Wikipedia edits flow through Kafka into Postgres (Supabase), a stream processor detects edit bursts, and a deployed Streamlit dashboard shows both live. Sections [2](#2-data-source)–[4](#4-design-decisions) record the data source and design decisions, made using a 20-minute calibration sample of the live stream (`calibration.py`); sections [5](#5-system-architecture)–[10](#10-repository-layout) describe the system that was built.
 
 ## 1. Story
 
-For this project, I am going to be interested in bursts of edits. A sudden cluster of edits to one article from several people often signals breaking news or an edit war. This pipeline detects those bursts as they happen across five language Wikipedias.
+For this project, I am interested in bursts of edits for pages on Wikipedia. A sudden cluster of edits to one article from several people often signals breaking news or an edit war. This pipeline detects those bursts as they happen across five language Wikipedias (English, Spanish, Chinese, German, and French).
 
 ## 2. Data source
 
@@ -28,7 +26,7 @@ For this project, I am going to be interested in bursts of edits. A sudden clust
 | Test ("canary") events are sent several times an hour with `meta.domain == "canary"` | Drop these before sending to Kafka |
 | No server-side filtering | All filtering (which wikis, which change types) happens in the producer |
 | Wikimedia asks clients to identify themselves | Send a descriptive `User-Agent` header (project name + contact email) |
-| Volume is high (measured: 39.7 events/sec across all wikis) | Filter in the producer (see Decision 1); after filtering, 2.68 events/sec remain |
+| Volume is high (measured: 39.7 events/sec across all wikis) | Filter in the producer (see [Decision 1](#decision-1-scope)); after filtering, 2.68 events/sec remain |
 
 ---
 
@@ -64,8 +62,8 @@ One raw event, simplified (values illustrative):
 
 | Field | Type | Meaning | Use in this project |
 |---|---|---|---|
-| `meta.id` | string (UUID) | Unique id of the event across the whole stream | **Candidate unique id** |
-| `meta.dt` | string (ISO 8601, UTC) | When the event was produced | **Candidate timestamp** |
+| `meta.id` | string (UUID) | Unique id of the event across the whole stream | **Unique id** (`event_id`) |
+| `meta.dt` | string (ISO 8601, UTC) | When the event was produced | **Timestamp** (`event_time`) |
 | `meta.domain` | string | Site the change happened on | Used to drop `canary` events |
 | `id` | integer | Recent-changes id **within one wiki** | Not globally unique (two wikis can share the same number) |
 | `type` | string | `edit`, `new` (page created), `log` (delete, block, move, upload…), `categorize`, `external` | **Category field** |
@@ -90,7 +88,7 @@ One raw event, simplified (values illustrative):
 - **Bots and edit types.** 32% of kept edits were made by bots. 97% were `edit` events and 3% were `new` pages.
 - **Edit sizes.** `byte_change` ranged from about −50,000 to +50,000 bytes, with a median of +53 bytes: most edits are small additions.
 - **Anonymous users.** For logged-out editors, `user` holds an IP address. The pipeline never stores names or IPs, only a hash (`editor_hash`) used to count distinct editors.
-- **Two clocks.** `meta.dt` is the event time. The time your consumer writes the row is a different time. Storing both lets the dashboard show pipeline lag.
+- **Two clocks.** `meta.dt` is the event time. The time the consumer writes the row is a different time. Storing both lets the dashboard show pipeline lag.
 
 - **Dropped connections.** During the sample the stream dropped twice and the client resumed with `Last-Event-ID`, so reconnect handling is required in the producer.
 
@@ -98,146 +96,7 @@ One raw event, simplified (values illustrative):
 
 ## 4. Design decisions
 
-### Decision 1: scope (what enters Kafka)
-
-| Option | Pros | Cons |
-|---|---|---|
-| A. Everything | Simplest; most data | High volume; Wikidata bot edits dominate the charts |
-| B. Only Wikipedias (`server_name` ends in `wikipedia.org`) | Matches the "Wikipedia" story; still busy | Drops Wikidata/Commons |
-| C. A short list (e.g. English, Spanish, German, French, Chinese Wikipedia) | Clean category for charts; predictable volume | Must confirm the volume still keeps the stream busy |
-| D. Only English Wikipedia | Smallest, easiest to explain | Weaker category field (only one wiki) |
-
-Also decide: keep all `type`s, or only `edit` + `new`? Keep all namespaces, or only articles (`namespace == 0`)?
-
-**Decision:** I will work on a suBset of Wikipedia articles. This subset will be based on language (English, Spanish, Chinese (zhwiki), German, and French). This will allow us to get reasonable data without too much noise or having the database fill up too fast (important because a free database has storage limitations). Keep only `edit` and `new` for articles (`namespace == 0`).
-
-### Decision 2: event schema (what each Kafka message contains)
-
-The assignment requires at least 6 fields, including a unique id, a timestamp, a category field and a numeric field. Candidate fields:
-
-| Field in your event | From raw field | Required role |
-|---|---|---|
-| `event_id` | `meta.id` | unique id |
-| `event_time` | `meta.dt` | timestamp |
-| `wiki` | `wiki` | category |
-| `change_type` | `type` | category |
-| `byte_change` | `length.new − length.old` | numeric |
-| `page_title` | `title` | |
-| `is_bot` | `bot` | |
-| `editor_hash` | hash of `user` ||
-| `page_url` | `meta.uri` ||
-
-**Decision:** 
-
-We will not keep track of revision numbers, just the changes in the byte length.
-
-I decided not to store `user` or `is_anonymous`, instead we will use a hash to determine number of entities changing a page.
-
-Bots are still measured to see how many people are doing it by hand versus how many have set up a bot to do something as an increase in by-hand submissions could indicate something more important to people is happening.
-
-`ingested_at` is a column what will be added by the database.
-
-### Decision 3: unique id
-
-| Option | Notes |
-|---|---|
-| `meta.id` (UUID) | Globally unique across all wikis; recommended |
-| `wiki` + `id` (composite) | Also unique, but two columns |
-| Generate your own UUID in the producer | Unique, but a resent event gets a *new* id, so duplicates can't be detected |
-
-**Decision:** 
-
-We will use `meta.id` from Wikipedia to ensure uniqueness as the event `meta.id` stays the same even if the event is resent (avoids duplication).
-
-### Decision 4: timestamp
-
-| Option | Notes |
-|---|---|
-| `meta.dt` (ISO string) | Readable, includes time zone (UTC) |
-| `timestamp` (Unix seconds) | Easy arithmetic, second-level precision |
-| Also add `ingested_at` in the consumer | Lets the dashboard show lag (event time vs. stored time) |
-
-**Decision:** 
-
-We will use `meta.dt` for the timestamp. The storage consumer will add `ingested_at`. This will allow us to see the time and the lag time.
-
-### Decision 5: topic
-
-- **Name:** should describe the domain, e.g. `wiki-edits` or `wikipedia.recent-changes`.
-- **Partitions:** the class lab used 3. More partitions allow more consumers in one group to share the work.
-- **Second topic for Part 4 (if used):** e.g. `wiki-alerts`.
-
-**Decision:** main topic `wikiedits`, partitions `3`, derived topic `edit-bursts` - Alerts
-
-Possible extension: bot activity spike
-
-### Decision 6: message key (the README must justify this in one sentence)
-
-Messages with the same key always go to the same partition, so their order is kept. The question is: **whose order matters for your processing?**
-
-| Key | Order kept for… | Good for | Risk |
-|---|---|---|---|
-| `wiki` | All events of one wiki | Per-wiki totals and rates | Skew: one huge wiki floods one partition |
-| `page_title` (or `wiki:title`) | All edits to one page | Edit wars, hot pages, per-page sequences | Spread is good; Main Page–style hot spots are rare |
-| No key | Nothing | Even spread | Can't do per-entity ordering |
-
-*Write your one-sentence justification. Link it to your derived metric from Decision 8.*
-
-**Decision:** key = `wiki:page_title`, because every edit to a given article lands in the same partition in order, so the burst consumer sees that article's complete edit sequence, and that including the wiki keeps same-named articles in different languages separate.
-
-### Decision 7: rate control
-
-| Option | Notes |
-|---|---|
-| Send every event that passes the filter | Most realistic |
-| Sample (e.g. keep 1 in N) | Lowers load on a free hosted database |
-| Throttle (max events per second) | Predictable, but delays events |
-
-Keep the free tier of your hosted database in mind: thousands of rows per minute add up fast. Also decide whether old rows get deleted after some time.
-
-**Decision:** 
-
-Send every event that passes the filter. If we filter too much then we miss edit spikes. We should plan to delete raw edits older than 2 days (may change later), and keep alerts permanently, since alerts are tiny.
-
-Check: at the measured 2.68 events/sec, 2 days is about 460,000 rows, roughly 150 MB including indexes, which fits a free hosted database.
-
-### Decision 8: the derived result (Part 4)
-
-| Idea | How it works | Output |
-|---|---|---|
-| Edits per minute per wiki | Tumbling 1-minute window, count by `wiki` | Table `edits_per_minute` |
-| Bot share | Rolling share of edits made by bots | Table or topic |
-| Large-deletion alert | `byte_change` below a threshold (e.g. −5,000 bytes), especially by anonymous users | Topic `wiki-alerts` + table |
-| **Edit-burst alert (hot page)** | **Same page edited N times within M minutes** | **Alert topic + table** |
-| Rolling average edit size | Moving average of `abs(byte_change)` per wiki | Table |
-
-**Decision:** 
-
-5 or more edits by non-bots to the same article within a sliding 10-minute window, from at least 2 distinct editors, with a 10-minute cooldown per article.
-
-Calibration (20-minute sample): this rule fired 5 alerts, about 1.3 per 5 minutes, which flags unusual activity without constant alerts. Without the 2-editor condition the same rule fired 19 times, mostly one person saving an article repeatedly (two of the five busiest articles had 8 edits from a single editor).
-
-The 2-editor condition matters a lot. Without it, the alert goes out 19 times instead of 5 during the calibration run. The sample shows why: two of the busiest articles had 8 edits from a single editor. That's one person saving repeatedly, not a burst
-
-#### Alert message format
-
-```json
-{
-    "alert_id": "...", "wiki": "enwiki", "page_title": "Some Breaking Story", "edit_count": 6, "distinct_editors": 4, "window_minutes": 10, "first_edit_at": "2026-12-07T18:02:11Z", "detected_at": "2026-12-07T18:09:40Z"
-}
-```
-
-### Decision 9: database
-
-| Option | Notes |
-|---|---|
-| Postgres in Docker for local development + hosted Postgres (Supabase / Neon) for the deployed dashboard | Same SQL both places; switch with a `DATABASE_URL` environment variable |
-| Hosted Postgres only | One fewer moving part; needs internet during development |
-
-**Decision:** Postgres in Docker for local development and Supabase for the deployed dashboard, switched with `DATABASE_URL`.
-
-
-## 5. Decision summary
+These decisions were made before building, using a 20-minute calibration sample of the live stream (`calibration.py`).
 
 | # | Decision | Choice |
 |---|---|---|
@@ -251,17 +110,226 @@ The 2-editor condition matters a lot. Without it, the alert goes out 19 times in
 | 8 | Derived result | Edit-burst alert: 5+ non-bot edits to one article within a sliding 10-minute window, from 2+ distinct editors, 10-minute cooldown (about 1.3 alerts per 5 minutes in calibration) |
 | 9 | Database | Postgres in Docker for local development; Supabase for the deployed dashboard, switched with `DATABASE_URL` |
 
----
+**Message key justification:** `wiki:page_title` is used because every edit to a given article lands in the same partition in order. This means the burst detector can see a given article's complete edit sequence. Additionally, including the `wiki` keeps same-named articles in different languages separate.
 
-## 6. Sections to complete in later phases
+<details>
+<summary><b>Design decisions (details)</b>: click to expand</summary>
 
-- System architecture diagram
-- How to run (docker compose, producer, consumers, dashboard)
-- Database schema
-- Dashboard: summary numbers and charts
-- Outcome and screenshots
+### Decision 1: scope
 
-## Notes for submission 
+I work on a subset of Wikipedia articles, chosen by language: English, Spanish, Chinese (`zhwiki`), German, and French. This gives reasonable data without too much noise, and without filling the database too fast (important because a free database has storage limits). Only `edit` and `new` events on articles (`namespace == 0`) are kept.
 
-**burst_detector.py**
-> Runs in its own consumer group, burst-detector, so it gets a full copy of every edit without taking anything from db-writer. That's the consumer-group idea from class, and worth one line in your README.
+### Decision 2: event schema
+
+| Field | From raw field | Role |
+|---|---|---|
+| `event_id` | `meta.id` | unique id |
+| `event_time` | `meta.dt` | timestamp |
+| `wiki` | `wiki` | category |
+| `change_type` | `type` | category |
+| `byte_change` | `length.new − length.old` | numeric |
+| `page_title` | `title` | |
+| `is_bot` | `bot` | |
+| `editor_hash` | hash of `user` | |
+| `page_url` | `meta.uri` | |
+
+Revision numbers are not kept, only the change in byte length (for new pages, the full page size). I decided not to store `user` or `is_anonymous`; instead, a hash is used to count how many different editors are changing a page. Bots are still measured to see how much editing is done by hand versus by bots, since an increase in by-hand edits could indicate that something more important to people is happening. 
+
+`ingested_at` is a column that is added when the row is saved.
+
+### Decision 3: unique id
+
+The unique id for every event is derived from Wikimedia's `meta.id` because it stays the same even if an event is resent, so duplicates are easily skippable.
+
+### Decision 4: timestamps
+
+`meta.dt` is the event time. The storage consumer adds `ingested_at`, which shows both when an edit happened and the pipeline's lag.
+
+### Decision 5: topics
+
+The main topic is `wikiedits` with 3 partitions. The derived topic is `edit-bursts` (for alerts). 
+
+> Possible extension: a bot-activity-spike alert.
+
+### Decision 6: message key
+
+The message key is `wiki:page_title`, as justified [above](#4-design-decisions). Keying by `wiki` alone would have suited per-wiki totals but would have put most traffic (English) on one partition; keying by article spreads the load and keeps each article's edits in order.
+
+### Decision 7: rate control
+
+Every event that passes the filter is sent. Nothing is sampled or throttled, so no edit spikes are missed. Raw edits older than 2 days are deleted, and alerts are kept permanently since they are tiny. At the measured 2.68 events/sec, 2 days is about 460,000 rows, roughly 150 MB including indexes, which fits a free hosted database.
+
+### Decision 8: derived result (Part 4)
+
+**An edit-burst alert:** 2 or more distinct users (non-bots), collectively making 5 or more edits to the same article within a sliding 10-minute window. 
+
+There is a 10-minute cooldown per article to reduce excessive alerts.
+
+**Calibration (20-minute sample):** this rule fired 5 alerts, about 1.3 per 5 minutes, which flags unusual activity without constant alerts.
+
+The 2-editor condition matters a lot. Without it, the alert goes out 19 times instead of 5 during the calibration run. The sample shows why: two of the busiest articles had 8 edits from a single editor. That's one person saving repeatedly, not a burst.
+
+**Alert message format:**
+
+```json
+{
+    "alert_id": "...", "wiki": "enwiki", "page_title": "Some Breaking Story", "edit_count": 6, "distinct_editors": 4, "window_minutes": 10, "first_edit_at": "2026-12-07T18:02:11Z", "detected_at": "2026-12-07T18:09:40Z"
+}
+```
+
+### Decision 9: database
+
+Postgres in Docker for local development, and Supabase for the deployed dashboard, switched with `DATABASE_URL`.
+
+</details>
+
+## 5. System architecture
+
+```mermaid
+flowchart TD
+    W["Wikimedia EventStreams<br/>recentchange (SSE)"] --> P["producer.py<br/>filter + reshape<br/>key = wiki:page_title"]
+    P --> T1[("Kafka topic<br/>wikiedits<br/>3 partitions")]
+    T1 -->|"group: db-writer"| C["consumer_db.py"]
+    T1 -->|"group: burst-detector"| B["burst_detector.py<br/>sliding 10-min window"]
+    B --> T2[("Kafka topic<br/>edit-bursts<br/>3 partitions")]
+    T2 -->|"group: db-writer"| C
+    C --> DB[("Postgres / Supabase<br/>tables: edits, edit_bursts")]
+    DB --> D["dashboard.py<br/>Streamlit, refreshes every 10 s"]
+```
+
+How data moves:
+
+1. **`producer.py`** 
+
+   1. reads the live stream (Wikimedia)
+   2. drops everything outside the scope ([Decision 1](#decision-1-scope))
+   3. turns each raw event into the 9-field event ([Decision 2](#decision-2-event-schema))
+   4. writes to the `wikiedits` topic with the key `wiki:page_title` ([Decision 6](#decision-6-message-key))
+   5. reconnects with `Last-Event-ID` when Wikimedia drops the connection
+2. **`consumer_db.py`** 
+   1. runs in consumer group **`db-writer`**
+   2. reads `wikiedits` and `edit-bursts` and inserts rows into `edits` and `edit_bursts` 
+   3. Kafka offsets are committed only after the rows are saved
+   4. `ON CONFLICT DO NOTHING` on the primary key means re-reading never creates duplicates
+   5. once an hour it deletes raw edits older than 2 days ([Decision 7](#decision-7-rate-control))
+3. **`burst_detector.py`** 
+   1. runs in its own consumer group, **`burst-detector`**, so it gets a full copy of every edit without taking anything from `db-writer`
+      > This is the consumer-group idea from class: two groups read the same topic independently, each with its own offsets. 
+   2. keeps a sliding 10-minute window of human edits per article 
+   3. publishes an alert to `edit-bursts` when the rule in [Decision 8](#decision-8-derived-result-part-4) is met
+4. **`dashboard.py`** 
+   1. reads the two tables and refreshes itself every 10 seconds
+
+**Infrastructure (`docker-compose.yml`):** 
+- Kafka 4.0 in KRaft mode (no ZooKeeper)
+- a one-off job that creates both topics with 3 partitions
+- Kafka UI at `localhost:8080`
+- Postgres 16 for local development
+
+The deployed dashboard reads from a hosted Supabase Postgres database instead (same code, only `DATABASE_URL` changes).
+
+## 6. How to run
+
+**Requirements:** Docker Desktop, Python 3.10–3.14 (3.15 is not supported by `confluent-kafka`).
+
+```bash
+# 1. Python environment
+py -3.14 -m venv .venv                 # macOS/Linux: python3 -m venv .venv
+source .venv/Scripts/activate          # PowerShell: .venv\Scripts\Activate.ps1 ; macOS/Linux: source .venv/bin/activate
+pip install -r requirements.txt
+
+# 2. Settings
+cp .env.example .env                   # then set WIKIMEDIA_USER_AGENT (and DATABASE_URL for Supabase)
+
+# 3. Kafka, Kafka UI and Postgres (also creates the topics and tables)
+docker compose up -d
+
+# 4. The pipeline: one terminal each, venv active
+python producer.py
+python consumer_db.py
+python burst_detector.py
+streamlit run dashboard.py             # http://localhost:8501
+```
+
+Each process starts with one command and runs without being touched. Stop any of them with Ctrl+C; stop the infrastructure with `docker compose down` (`down -v` also deletes the data).
+
+**Deployed version.** The dashboard is deployed on *Streamlit Community Cloud* from this repository, with `DATABASE_URL` (the Supabase session-pooler connection string) stored in the app's secrets. The producer and consumers run on my computer and write to Supabase. **The dashboard shows new data only while the pipeline is running**; when it is stopped, the dashboard still loads and shows the most recent data.
+
+## 7. Database schema
+
+Defined in `sql/schema.sql` (run automatically by the local Postgres container, and once against Supabase).
+
+**`edits`**: one row per kept edit (Part 3)
+
+| Column | Type | Notes |
+|---|---|---|
+| `event_id` | text, primary key | `meta.id` from Wikimedia; makes inserts idempotent |
+| `event_time` | timestamptz | `meta.dt`, when the edit happened |
+| `wiki` | text | `enwiki`, `frwiki`, `eswiki`, `dewiki`, `zhwiki` |
+| `change_type` | text | `edit` or `new` |
+| `page_title` | text | article title |
+| `byte_change` | integer | `length.new − length.old` (full size for new pages) |
+| `is_bot` | boolean | edit made by a flagged bot account |
+| `editor_hash` | text | hash of the username; names and IPs are never stored |
+| `page_url` | text | link to the article |
+| `ingested_at` | timestamptz | when the row was saved; `ingested_at − event_time` is the pipeline lag |
+
+**`edit_bursts`**: one row per burst alert (Part 4)
+
+| Column | Type | Notes |
+|---|---|---|
+| `alert_id` | text, primary key | hash of article + first edit time, so a replay cannot duplicate an alert |
+| `wiki`, `page_title` | text | the article |
+| `edit_count`, `distinct_editors` | integer | size of the burst |
+| `window_minutes` | integer | 10 |
+| `first_edit_at`, `detected_at` | timestamptz | when the burst started and when it was flagged |
+| `page_url` | text | link to the article |
+
+## 8. Dashboard
+
+[Open the live dashboard](https://dekafka-mac6ewnjzd8u2ryujpxwph.streamlit.app/). It refreshes every 10 seconds with no manual reload. All times are UTC.
+
+**Summary numbers:** edits in the last 10 minutes, edits per minute, bot share in the last hour, bursts in the last 24 hours, and median pipeline lag.
+
+**Charts:**
+
+1. **Edits per minute, by language** (last hour): how busy each Wikipedia is right now.
+2. **Share of human vs. bot edits** (last hour): the proportion of each wiki's edits made by bots.
+3. **Most-edited articles** (last 30 minutes, human edits): where editors are concentrating.
+4. **Bursts over time** (last 24 hours): one dot per burst, colored by language, larger dots for more edits; overlapping dots stack upward.
+
+**Derived result (Part 4):** the bursts chart and a "Latest burst alerts" table with a link to each article.
+
+**Design choices.** Colors come from the colorblind-safe Okabe-Ito palette, and each language keeps the same color in every chart. Human vs. bot uses dark gray and light sand, which differ in lightness (about 5:1 contrast) so they are distinguishable with any type of color vision.
+
+## 9. Outcome
+
+The pipeline ran end to end: Wikipedia edits appear on the deployed dashboard within seconds, and the `edits` row count grows continuously while the producer runs.
+
+- **Volume.** The full stream averaged 39.7 events/sec; after filtering, 2.68 kept edits/sec (about 160 per minute). English Wikipedia produced 72% of kept edits.
+- **Bots.** About a third of article edits (32% in calibration) came from bots, with large differences between languages (visible in chart 2 of the [dashboard](#8-dashboard)).
+- **Bursts.** The burst rule fired about once every few minutes, matching calibration (1.3 per 5 minutes). In the first 30 minutes on Supabase it flagged 4 bursts across three languages, for example *Ice hockey in Canada* (English, 5 edits from 3 editors), *Partido Comunista de Ucrania* (Spanish), *Friedrich Nietzsche* (English) and *Alexander Peiper* (German).
+- **The 2-editor condition matters.** Without it, the same rule fired almost 4 times as often (19 vs. 5 alerts in calibration), mostly one person saving an article repeatedly.
+- **Reliability.** Wikimedia drops long connections (twice in the 20-minute calibration run); the client reconnects and resumes with `Last-Event-ID`, and the producer uses the same logic. Because offsets are committed only after the database write and inserts are idempotent, a restarted consumer neither loses nor duplicates rows.
+
+Screenshots:
+
+![Summary numbers and charts](screenshots/dashboard_top.png)
+![Burst timeline and alerts](screenshots/dashboard_bursts.png)
+*note:* It was 3-4 am in China at the time this dashboard was up, so it is not surprising that there were no bursts.
+
+## 10. Repository layout
+
+| File | Purpose |
+|---|---|
+| `producer.py` | Part 1: Wikimedia stream → Kafka topic `wikiedits` |
+| `consumer_db.py` | Part 3: topics → Postgres tables (consumer group `db-writer`) |
+| `burst_detector.py` | Part 4: burst alerts → topic `edit-bursts` (consumer group `burst-detector`) |
+| `dashboard.py` | Part 5: Streamlit dashboard |
+| `docker-compose.yml` | Kafka, topic setup, Kafka UI, Postgres |
+| `sql/schema.sql` | Table definitions |
+| `calibration.py` | Phase 0 tool: samples the stream and tests burst thresholds |
+| `.env.example` | Settings template (copy to `.env`) |
+| `requirements.txt` | Python packages |
+
+**Possible extensions:** a bot-activity-spike alert, page-protection log events as an extra burst signal, and Flink for windowed aggregations.

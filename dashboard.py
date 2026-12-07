@@ -143,7 +143,13 @@ def live_view():
     c2.metric("Edits per minute", f"{edits_10m / 10:.1f}")
     c3.metric("Bot share, last hour", f"{bot_share:.0%}")
     c4.metric("Bursts, last 24 h", f"{bursts_24h}")
-    c5.metric("Pipeline lag (median)", "–" if pd.isna(lag) else f"{max(float(lag), 0):.1f} s",
+    if pd.isna(lag):
+        lag_text = "–"
+    elif float(lag) < 1:
+        lag_text = "under 1 s"   # clock differences make sub-second values unreliable
+    else:
+        lag_text = f"{float(lag):.1f} s"
+    c5.metric("Pipeline lag (median)", lag_text,
               help="Time from the edit on Wikipedia to the row being saved in the database")
 
     if edits_60m == 0:
