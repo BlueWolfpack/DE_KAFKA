@@ -26,7 +26,7 @@ For this project, I am interested in bursts of edits for pages on Wikipedia. A s
 | Test ("canary") events are sent several times an hour with `meta.domain == "canary"` | Drop these before sending to Kafka |
 | No server-side filtering | All filtering (which wikis, which change types) happens in the producer |
 | Wikimedia asks clients to identify themselves | Send a descriptive `User-Agent` header (project name + contact email) |
-| Volume is high (measured: 39.7 events/sec across all wikis) | Filter in the producer (see [Decision 1](#decision-1-scope)); after filtering, 2.68 events/sec remain |
+| Volume is high (measured: 39.7 events/sec across all wikis) | Filter in the producer (see [Decision 1](#decision-1)); after filtering, 2.68 events/sec remain |
 
 ---
 
@@ -100,15 +100,15 @@ These decisions were made before building, using a 20-minute calibration sample 
 
 | # | Decision | Choice |
 |---|---|---|
-| 1 | Scope | English, Spanish, Chinese, German and French Wikipedia; `edit` and `new` events on articles only (namespace 0) |
-| 2 | Event fields | `event_id`, `event_time`, `wiki`, `change_type`, `page_title`, `byte_change`, `is_bot`, `editor_hash`, `page_url`; database adds `ingested_at` |
-| 3 | Unique id | `meta.id` (UUID from Wikimedia), stored as `event_id` |
-| 4 | Timestamp | `meta.dt` as `event_time`; storage consumer adds `ingested_at` to measure lag |
-| 5 | Topic name / partitions | Main topic `wikiedits`, 3 partitions; derived topic `edit-bursts` |
-| 6 | Message key + justification | `wiki:page_title`, so each article's edits arrive in order at the burst consumer, and same-named articles in different languages stay separate |
-| 7 | Rate control | Send every event that passes the filter; delete raw edits older than 2 days, keep alerts permanently |
-| 8 | Derived result | Edit-burst alert: 5+ non-bot edits to one article within a sliding 10-minute window, from 2+ distinct editors, 10-minute cooldown (about 1.3 alerts per 5 minutes in calibration) |
-| 9 | Database | Postgres in Docker for local development; Supabase for the deployed dashboard, switched with `DATABASE_URL` |
+| <a id="decision-1"></a>1 | Scope | English, Spanish, Chinese, German and French Wikipedia; `edit` and `new` events on articles only (namespace 0) |
+| <a id="decision-2"></a>2 | Event fields | `event_id`, `event_time`, `wiki`, `change_type`, `page_title`, `byte_change`, `is_bot`, `editor_hash`, `page_url`; database adds `ingested_at` |
+| <a id="decision-3"></a>3 | Unique id | `meta.id` (UUID from Wikimedia), stored as `event_id` |
+| <a id="decision-4"></a>4 | Timestamp | `meta.dt` as `event_time`; storage consumer adds `ingested_at` to measure lag |
+| <a id="decision-5"></a>5 | Topic name / partitions | Main topic `wikiedits`, 3 partitions; derived topic `edit-bursts` |
+| <a id="decision-6"></a>6 | Message key + justification | `wiki:page_title`, so each article's edits arrive in order at the burst consumer, and same-named articles in different languages stay separate |
+| <a id="decision-7"></a>7 | Rate control | Send every event that passes the filter; delete raw edits older than 2 days, keep alerts permanently |
+| <a id="decision-8"></a>8 | Derived result | Edit-burst alert: 5+ non-bot edits to one article within a sliding 10-minute window, from 2+ distinct editors, 10-minute cooldown (about 1.3 alerts per 5 minutes in calibration) |
+| <a id="decision-9"></a>9 | Database | Postgres in Docker for local development; Supabase for the deployed dashboard, switched with `DATABASE_URL` |
 
 **Message key justification:** `wiki:page_title` is used because every edit to a given article lands in the same partition in order. This means the burst detector can see a given article's complete edit sequence. Additionally, including the `wiki` keeps same-named articles in different languages separate.
 
@@ -202,21 +202,21 @@ How data moves:
 1. **`producer.py`** 
 
    1. reads the live stream (Wikimedia)
-   2. drops everything outside the scope ([Decision 1](#decision-1-scope))
-   3. turns each raw event into the 9-field event ([Decision 2](#decision-2-event-schema))
-   4. writes to the `wikiedits` topic with the key `wiki:page_title` ([Decision 6](#decision-6-message-key))
+   2. drops everything outside the scope ([Decision 1](#decision-1))
+   3. turns each raw event into the 9-field event ([Decision 2](#decision-2))
+   4. writes to the `wikiedits` topic with the key `wiki:page_title` ([Decision 6](#decision-6))
    5. reconnects with `Last-Event-ID` when Wikimedia drops the connection
 2. **`consumer_db.py`** 
    1. runs in consumer group **`db-writer`**
    2. reads `wikiedits` and `edit-bursts` and inserts rows into `edits` and `edit_bursts` 
    3. Kafka offsets are committed only after the rows are saved
    4. `ON CONFLICT DO NOTHING` on the primary key means re-reading never creates duplicates
-   5. once an hour it deletes raw edits older than 2 days ([Decision 7](#decision-7-rate-control))
+   5. once an hour it deletes raw edits older than 2 days ([Decision 7](#decision-7))
 3. **`burst_detector.py`** 
    1. runs in its own consumer group, **`burst-detector`**, so it gets a full copy of every edit without taking anything from `db-writer`
       > This is the consumer-group idea from class: two groups read the same topic independently, each with its own offsets. 
    2. keeps a sliding 10-minute window of human edits per article 
-   3. publishes an alert to `edit-bursts` when the rule in [Decision 8](#decision-8-derived-result-part-4) is met
+   3. publishes an alert to `edit-bursts` when the rule in [Decision 8](#decision-8) is met
 4. **`dashboard.py`** 
    1. reads the two tables and refreshes itself every 10 seconds
 
