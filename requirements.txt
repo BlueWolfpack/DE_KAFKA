@@ -1,0 +1,6 @@
+requests
+python-dotenv
+confluent-kafka
+psycopg[binary]
+pandas
+streamlit
